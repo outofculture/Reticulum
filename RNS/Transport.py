@@ -1421,6 +1421,12 @@ class Transport:
                         Transport.jobs_locked = False
                         return
 
+                # Handle onion-routed packets
+                if packet.context == RNS.Packet.ONION:
+                    if Transport.handle_onion(packet):
+                        Transport.jobs_locked = False
+                        return
+
                 # If the packet is in transport, check whether we
                 # are the designated next hop, and process it
                 # accordingly if we are.
@@ -2641,6 +2647,85 @@ class Transport:
                 RNS.log("The contained exception was: "+str(e), RNS.LOG_ERROR)
 
             return None
+
+    # Onion routing callbacks
+    onion_packet_callback = None
+
+    @staticmethod
+    def set_onion_packet_callback(callback):
+        """
+        Set a callback function to handle received onion packets.
+
+        The callback will be invoked when this node receives an onion packet
+        where it is the final destination. The callback signature should be:
+            callback(sender_hash, payload, packet)
+
+        For relay packets, the packet is automatically forwarded without
+        invoking the callback.
+
+        :param callback: A function with signature (sender_hash, payload, packet)
+        """
+        Transport.onion_packet_callback = callback
+
+    @staticmethod
+    def handle_onion(packet):
+        """
+        Handle an incoming onion-routed packet.
+
+        If we're a relay, peel one layer and forward.
+        If we're the destination, deliver to the registered callback.
+
+        :param packet: The received Packet object
+        :returns: True if handled, False otherwise
+        """
+        try:
+            from RNS.Onion import peel_onion, send_onion_packet, LAYER_RELAY, LAYER_FINAL, OnionDecryptionError
+
+            # Try to decrypt with our identity
+            try:
+                layer_type, hash_data, inner_data = peel_onion(packet.data, Transport.identity)
+            except OnionDecryptionError:
+                # We couldn't decrypt, this packet is not for us
+                RNS.log("Received onion packet we cannot decrypt, ignoring", RNS.LOG_DEBUG)
+                return False
+
+            if layer_type == LAYER_FINAL:
+                # We are the final destination
+                sender_hash = hash_data
+                payload = inner_data
+                RNS.log(f"Received onion message from {RNS.prettyhexrep(sender_hash)}", RNS.LOG_DEBUG)
+
+                if Transport.onion_packet_callback:
+                    try:
+                        Transport.onion_packet_callback(sender_hash, payload, packet)
+                    except Exception as e:
+                        RNS.log(f"Error in onion packet callback: {e}", RNS.LOG_ERROR)
+                else:
+                    RNS.log("No onion callback registered, message dropped", RNS.LOG_DEBUG)
+
+                return True
+
+            elif layer_type == LAYER_RELAY:
+                # We are a relay - forward to next hop
+                next_hop_hash = hash_data
+                encrypted_inner = inner_data
+
+                RNS.log(f"Relaying onion packet to {RNS.prettyhexrep(next_hop_hash)}", RNS.LOG_DEBUG)
+
+                # Forward to next hop
+                success = send_onion_packet(next_hop_hash, encrypted_inner, packet.receiving_interface)
+                if not success:
+                    RNS.log(f"Failed to forward onion to {RNS.prettyhexrep(next_hop_hash)}", RNS.LOG_WARNING)
+
+                return True
+
+            else:
+                RNS.log(f"Invalid onion layer type: {layer_type}", RNS.LOG_WARNING)
+                return False
+
+        except Exception as e:
+            RNS.log(f"Error handling onion packet: {e}", RNS.LOG_ERROR)
+            return False
 
     @staticmethod
     def path_request_handler(data, packet):
